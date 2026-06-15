@@ -5,7 +5,7 @@ from datetime import datetime, timedelta
 from model.stock_signal import StockSignal
 from model.strategy_result import StrategyResult
 from strategy.base_strategy import BaseStrategy
-
+from strategy.strategy_helper import StrategyHelper
 
 # ==========================================
 # KDJ状态
@@ -14,16 +14,6 @@ class KDJStatus(Enum):
     UNKNOWN = "unknown"
     GOLDEN_CROSS = "GoldenCross"
     DEAD_CROSS = "DeadCross"
-
-
-# ==========================================
-# 转换股票代码
-# ==========================================
-def convert_code(code):
-    if code.startswith(("60", "68")):
-        return "sh." + code
-
-    return "sz." + code
 
 
 # ==========================================
@@ -96,23 +86,55 @@ def is_dead_cross(df, idx):
 # ==========================================
 # 查找最近一次交叉
 # ==========================================
-def find_last_cross(df):
-    latest = len(df) - 1
+def find_last_cross(
+        df,
+        start_index=None,
+        start_date=None
+):
+    """
+    查找最近一次金叉/死叉
 
-    for idx in range(latest, 0, -1):
+    返回:
+    (
+        KDJStatus,
+        cross_date,
+        days_after_cross
+    )
+    """
+
+    # 默认从最后一条开始
+    if start_index is None:
+
+        if start_date is not None:
+
+            matched = df.index[df["date"] == start_date]
+
+            if len(matched) == 0:
+                raise Exception(
+                    f"日期 {start_date} 不存在"
+                )
+
+            start_index = matched[0]
+
+        else:
+            start_index = len(df) - 1
+
+    for idx in range(start_index, 0, -1):
 
         if is_dead_cross(df, idx):
+
             return (
                 KDJStatus.DEAD_CROSS,
                 df.iloc[idx]["date"],
-                latest - idx
+                start_index - idx
             )
 
         if is_golden_cross(df, idx):
+
             return (
                 KDJStatus.GOLDEN_CROSS,
                 df.iloc[idx]["date"],
-                latest - idx
+                start_index - idx
             )
 
     return (
@@ -120,7 +142,6 @@ def find_last_cross(df):
         "",
         0
     )
-
 
 # ==========================================
 # J连续上涨天数
@@ -152,43 +173,6 @@ def get_latest_trade_index(df):
     return latest, prev
 
 
-# ==========================================
-# 获取日线
-# ==========================================
-def get_daily_data(code):
-    bs_code = convert_code(code)
-
-    start_date = (
-            datetime.now() - timedelta(days=180)
-    ).strftime("%Y-%m-%d")
-
-    rs = bs.query_history_k_data_plus(
-        bs_code,
-        "date,open,high,low,close",
-        start_date=start_date,
-        frequency="d",
-        adjustflag="2"
-    )
-
-    rows = []
-
-    while rs.error_code == "0" and rs.next():
-        rows.append(rs.get_row_data())
-
-    if len(rows) == 0:
-        raise Exception("无数据")
-
-    df = pd.DataFrame(
-        rows,
-        columns=rs.fields
-    )
-
-    for col in ["open", "high", "low", "close"]:
-        df[col] = df[col].astype(float)
-
-    return df
-
-
 class KDJStrategy(BaseStrategy):
 
     def select(self, stock_pool):
@@ -208,7 +192,7 @@ class KDJStrategy(BaseStrategy):
 
             try:
 
-                df = get_daily_data(code)
+                df = StrategyHelper.get_daily_data(code)
 
                 if len(df) < 30:
                     continue
