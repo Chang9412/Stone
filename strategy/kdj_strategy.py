@@ -212,7 +212,7 @@ class KDJStrategy(BaseStrategy):
                 j_up_days = calc_j_up_days(df)
 
                 # A数组：昨日金叉
-                if is_golden_cross(df, latest):
+                if is_golden_cross(df, latest) and current_j < 25:
                     golden_cross_list.append(
                         StockSignal(
                             code=code,
@@ -234,7 +234,7 @@ class KDJStrategy(BaseStrategy):
                     continue
 
                 # B数组：昨日死叉
-                if is_dead_cross(df, latest):
+                if is_dead_cross(df, latest)  and current_j > 60:
                     dead_cross_list.append(
                         StockSignal(
                             code=code,
@@ -258,8 +258,10 @@ class KDJStrategy(BaseStrategy):
                 # 最近一次交叉
                 last_status, last_date, days_after_cross = find_last_cross(df)
 
-                # C数组
-                if last_status == KDJStatus.DEAD_CROSS and current_j < 5:
+                if (
+                        last_status == KDJStatus.DEAD_CROSS
+                        and current_j < 10
+                ):
 
                     signal = StockSignal(
                         code=code,
@@ -274,11 +276,10 @@ class KDJStrategy(BaseStrategy):
                         j_up_days=j_up_days
                     )
 
-                    watch_list.append(signal)
-
-                    # D数组
-                    if current_j < 0 and j_up_days >= 2:
+                    if j_up_days >= 1 and abs(current_k - current_d) < 8.0:
                         focus_watch_list.append(signal)
+
+                    watch_list.append(signal)
 
             except Exception as e:
 
@@ -287,6 +288,14 @@ class KDJStrategy(BaseStrategy):
                 )
 
             # 根据J值排序
+        golden_cross_list.sort(
+            key=lambda x: x.j_value
+        )
+
+        dead_cross_list.sort(
+            key=lambda x: x.j_value
+        )
+
         watch_list.sort(
             key=lambda x: x.j_value
         )
