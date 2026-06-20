@@ -5,7 +5,7 @@ from notifier.dingtalk_notifier import DingTalkNotifier
 from notifier.excel_exporter import export_to_excel
 import baostock as bs
 from strategy.kdj_strategy import KDJStrategy
-
+from ths_importer import THSImporter
 
 # ==========================================
 # 股票池
@@ -69,7 +69,7 @@ def addNotifierText(lines, gtitle, group):
     for s in group:
         lines.append(
             f"- {s.name}({s.code}) "
-            f"收盘价:{s.price:<.2f}"
+            f"昨收:{s.price:<.2f}"
             f" J:{s.j_value:<.2f}"
             # f"最近交叉:{s.last_cross_date:<12}"
             # f"距今:{s.days_after_cross:<3}天  "
@@ -111,6 +111,9 @@ def onGotReslut(result):
         result.watch_list,
         result.focus_watch_list
     )
+
+    ths = THSImporter()
+    ths.import_target_stocks(result.watch_list)
 
     notifier = DingTalkNotifier(
         # webhook= os.getenv("DINGTALK_WEBHOOK"),
