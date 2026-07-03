@@ -16,3 +16,7 @@ class Trade:
 
     profit: float = 0
     profit_pct: float = 0
+
+    # 价格类型标记: "close" 或 "14:30"
+    buy_price_type: str = "close"
+    sell_price_type: str = "close"

@@ -19,6 +19,9 @@
 继承 BaseStrategy，兼容 BacktestEngine 回测。
 """
 
+import threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
+
 import numpy as np
 import pandas as pd
 
@@ -28,6 +31,9 @@ from strategy.base_strategy import BaseStrategy
 from strategy.strategy_helper import StrategyHelper
 from notifier.dingtalk_notifier import DingTalkNotifier
 
+# baostock 非线程安全（全局单连接），所有 baostock API 调用需加锁
+_bs_lock = threading.Lock()
+
 
 # ============================================================
 # 策略参数
@@ -36,7 +42,7 @@ CONFIG = {
     "hard_filters": {
         "price_min": 8.0,
         "price_max": 80.0,
-        "days_listed_min": 250,          # 上市天数（用数据行数近似）
+        "days_listed_min": 60,          # 上市天数（用数据行数近似）
         "exclude_st": True,
         "volume_ratio_min": 1.2,         # 量比
         "turnover_rate_min": 5.0,        # 换手率（%）
@@ -378,15 +384,15 @@ class MomentumRelayStrategy(BaseStrategy):
         return False
 
     # ----------------------------------------------------------
-    # 每日选股主流程
+    # 每日选股主流程（多线程并发）
     # ----------------------------------------------------------
-    def select(self, stock_pool: list) -> StrategyResult:
+    def select(self, stock_pool: list = None, max_workers: int = 5) -> StrategyResult:
         buy_candidates = []
         sell_signals = []
         watch_list = []
         focus_watch_list = []
 
-        # 大盘环境
+        # 大盘环境（baostock 调用，在主线程完成）
         market_return = StrategyHelper.get_index_return()
         print(f"上证指数当日涨跌幅: {market_return:.2f}%")
 
@@ -394,40 +400,56 @@ class MomentumRelayStrategy(BaseStrategy):
             print("大盘跌幅超过 1%，暂停买入。")
             return StrategyResult([], [], [], [])
 
+        # 拉取全市场标的，忽略传入的 stock_pool
+        with _bs_lock:
+            stock_pool = StrategyHelper.get_all_stocks()
+        print(f"全市场在市 A 股: {len(stock_pool)} 只")
+
         buy_th = self.config["scoring"]["buy_score_threshold"]
         watch_th = self.config["scoring"]["watch_score_threshold"]
         focus_gap = self.config["scoring"]["focus_gap"]
 
-        for stock in stock_pool:
+        total = len(stock_pool)
+        done_count = 0
+        done_lock = threading.Lock()
+
+        def _process_stock(stock):
+            """单只股票处理：拉数据 → 硬筛 → 评分（线程安全）"""
+            nonlocal done_count
             code = stock["code"]
             name = stock["name"]
-            print(f"请求 {name}({code}) 数据")
 
             try:
-                df = StrategyHelper.get_daily_data(code, days=500)
-                if len(df) < 60:
-                    continue
-                print(f"  成功获取 {name} 数据（{len(df)} 天）")
+                # baostock 非线程安全，加锁保护数据获取
+                with _bs_lock:
+                    df = StrategyHelper.get_daily_data(code, days=180)
 
+                if len(df) < 60:
+                    return None
+
+                # 以下均为纯 pandas 计算，无需加锁
                 df = _ensure_indicators(df)
                 latest = len(df) - 1
                 latest_date = str(df.iloc[latest]["date"])
+                close_price = float(df.iloc[latest]["close"])
                 close_price = float(df.iloc[latest]["close"])
                 row = df.iloc[latest]
 
                 # 卖出信号检查（趋势走坏）
                 if self._check_trend_breakdown(df, latest):
-                    sell_signals.append(StockSignal(
-                        code=code, name=name, price=close_price,
-                        k_value=0, d_value=0, j_value=0,
-                        kdj_status="Sell",
-                        last_cross_date=latest_date,
-                    ))
-                    continue
+                    return {
+                        "type": "sell",
+                        "signal": StockSignal(
+                            code=code, name=name, price=close_price,
+                            k_value=0, d_value=0, j_value=0,
+                            kdj_status="Sell",
+                            last_cross_date=latest_date,
+                        ),
+                    }
 
                 # 硬性筛选
                 if not self._passes_hard_filter(df, latest):
-                    continue
+                    return None
 
                 # 综合评分
                 score = self._calc_score(df, latest, name, market_return)
@@ -457,14 +479,42 @@ class MomentumRelayStrategy(BaseStrategy):
                 )
 
                 if score >= buy_th:
-                    buy_candidates.append(signal)
+                    return {"type": "buy", "signal": signal}
                 elif score >= watch_th:
-                    watch_list.append(signal)
-                    if score >= buy_th - focus_gap:
-                        focus_watch_list.append(signal)
+                    return {
+                        "type": "watch",
+                        "signal": signal,
+                        "focus": score >= buy_th - focus_gap,
+                    }
+                return None
 
             except Exception as e:
                 print(f"  {code} {name} 处理失败: {e}")
+                return None
+
+        # 多线程并发处理
+        print(f"开始并发选股（{max_workers} 线程，共 {total} 只）")
+        with ThreadPoolExecutor(max_workers=max_workers) as executor:
+            futures = [executor.submit(_process_stock, stock) for stock in stock_pool]
+            for future in as_completed(futures):
+                result = future.result()
+                with done_lock:
+                    done_count += 1
+                    if done_count % 10 == 0 or done_count == total:
+                        print(f"  进度: {done_count}/{total}")
+
+                if result is None:
+                    continue
+
+                rtype = result["type"]
+                if rtype == "sell":
+                    sell_signals.append(result["signal"])
+                elif rtype == "buy":
+                    buy_candidates.append(result["signal"])
+                elif rtype == "watch":
+                    watch_list.append(result["signal"])
+                    if result.get("focus"):
+                        focus_watch_list.append(result["signal"])
 
         # 按评分降序
         buy_candidates.sort(key=lambda x: x.score, reverse=True)
@@ -519,7 +569,7 @@ class MomentumRelayStrategy(BaseStrategy):
 
         # self.addNotifierText(lines, "🔥候选", golden_cross_list)
 
-        self.addNotifierText(lines, "🔥卖出", dead_cross_list)
+        # self.addNotifierText(lines, "🔥卖出", dead_cross_list)
 
         self.addNotifierText(lines, "⭐观察", watch_list)
 
@@ -544,15 +594,15 @@ class MomentumRelayStrategy(BaseStrategy):
 
 
     def onGotReslut(self, result):
-        self.print_group(
-        "候选",
-        result.golden_cross_list
-        )
+        # self.print_group(
+        # "候选",
+        # result.golden_cross_list
+        # )
 
-        self.print_group(
-            "卖出",
-            result.dead_cross_list
-        )
+        # self.print_group(
+        #     "卖出",
+        #     result.dead_cross_list
+        # )
 
         self.print_group(
             "观察池",

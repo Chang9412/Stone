@@ -13,6 +13,22 @@ from strategy.momentum_relay_strategy import MomentumRelayStrategy
 def load_stock_pool():
     with open("stocks.json", "r", encoding="utf-8") as f:
         return json.load(f)
+    
+
+def momentum_relay_strategy(pool):
+    strategy = MomentumRelayStrategy()
+    result = strategy.select(
+        pool
+    )
+    strategy.onGotReslut(result)
+    
+
+def kdj_strategy(pool):
+    strategy = KDJStrategy()
+    result = strategy.select(
+        pool
+    )
+    strategy.onGotReslut(result)
 
 # ==========================================
 # 主函数
@@ -25,13 +41,11 @@ def main():
 
     stock_pool = load_stock_pool()
 
-    # strategy = KDJStrategy()
-    strategy = MomentumRelayStrategy()
-
-    result = strategy.select(
-        stock_pool
-    )
-    strategy.onGotReslut(result)
+    kdj_strategy(stock_pool)
+    
+    # momentum_relay_strategy(stock_pool)
+    
+    
     bs.logout()
 
 

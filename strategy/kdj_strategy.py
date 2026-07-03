@@ -1,6 +1,9 @@
 from enum import Enum
+import json
+import os
 import pandas as pd
 import numpy as np
+from datetime import datetime
 from model.stock_signal import StockSignal
 from model.strategy_result import StrategyResult
 from strategy.base_strategy import BaseStrategy
@@ -240,9 +243,11 @@ class KDJStrategy(BaseStrategy):
                         last_cross_date=last_date, days_after_cross=days_after_cross,
                         j_up_days=j_up_days
                     )
-                    if j_up_days >= 1 and abs(current_k - current_d) < 8.0:
+                    # if j_up_days >= 1 and abs(current_k - current_d) < 8.0:
+                    if current_j < -5:
                         focus_watch_list.append(signal)
-                    watch_list.append(signal)
+                    elif j_up_days >= 1 and abs(current_k - current_d) < 5.0:
+                        focus_watch_list.append(signal)
 
             except Exception as e:
                 print(f"{code} {name} 处理失败: {e}")
@@ -255,6 +260,113 @@ class KDJStrategy(BaseStrategy):
         return StrategyResult(golden_cross_list, dead_cross_list, watch_list, focus_watch_list)
 
 
+
+    # ==========================================
+    # 昨日重点观察 — 保存 / 加载 / 获取今日涨幅
+    # ==========================================
+
+    _FOCUS_WATCH_FILE = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        "output", "focus_watch_prev.json"
+    )
+
+    def _save_focus_watch(self, focus_watch_list):
+        """保存今日重点观察列表到 JSON 文件，供下次运行时回溯"""
+        data = {
+            "date": datetime.now().strftime("%Y-%m-%d"),
+            "stocks": [
+                {
+                    "code": s.code,
+                    "name": s.name,
+                    "price": s.price,
+                    "j_value": s.j_value,
+                    "last_cross_date": s.last_cross_date,
+                }
+                for s in focus_watch_list
+            ]
+        }
+        os.makedirs(os.path.dirname(self._FOCUS_WATCH_FILE), exist_ok=True)
+        with open(self._FOCUS_WATCH_FILE, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        print(f"已保存今日重点观察 ({len(focus_watch_list)} 只) 到 {self._FOCUS_WATCH_FILE}")
+
+    def _load_prev_focus_watch(self):
+        """加载上次运行保存的重点观察列表，无文件返回 None"""
+        if not os.path.exists(self._FOCUS_WATCH_FILE):
+            return None
+        try:
+            with open(self._FOCUS_WATCH_FILE, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception as e:
+            print(f"读取历史重点观察文件失败: {e}")
+            return None
+
+    def _get_today_pct_change(self, code: str) -> float:
+        """获取某只股票最新交易日的涨跌幅（%），失败返回 None"""
+        try:
+            df = StrategyHelper.get_daily_data(code, days=5)
+            if len(df) == 0:
+                return None
+            pct = float(df.iloc[-1]["pctChg"])
+            return pct
+        except Exception:
+            return None
+
+    def _build_prev_focus_section(self, prev_data):
+        """
+        根据上次保存的重点观察列表，获取今日涨幅，构建 Markdown 段落
+        返回 (markdown_lines, has_data)
+        """
+        lines = []
+        if not prev_data or not prev_data.get("stocks"):
+            return lines, False
+
+        prev_date = prev_data.get("date", "未知日期")
+        stocks = prev_data["stocks"]
+        lines.append("")
+        lines.append(f"### 📊 昨日重点观察今日表现（{prev_date}）")
+        lines.append("")
+
+        up_count = 0
+        down_count = 0
+        total_pct = 0.0
+        valid_count = 0
+
+        for s in stocks:
+            code = s["code"]
+            name = s["name"]
+            prev_price = s.get("price", 0)
+            pct = self._get_today_pct_change(code)
+
+            if pct is None:
+                lines.append(f"- {name}({code}) 昨收:{prev_price:.2f} 今日涨幅: 获取失败")
+                continue
+
+            valid_count += 1
+            total_pct += pct
+            if pct >= 0:
+                up_count += 1
+                arrow = "🔴"  # A股红色=涨
+            else:
+                down_count += 1
+                arrow = "🟢"  # A股绿色=跌
+
+            lines.append(
+                f"- {arrow} {name}({code}) "
+                f"昨收:{prev_price:.2f} "
+                f"今日:{pct:+.2f}%"
+            )
+
+        if valid_count > 0:
+            avg_pct = total_pct / valid_count
+            lines.append("")
+            lines.append(
+                f"> 共 {valid_count} 只  "
+                f"涨:{up_count} 跌:{down_count}  "
+                f"平均涨幅:{avg_pct:+.2f}%"
+            )
+
+        return lines, True
 
     # ==========================================
     # 输出
@@ -289,13 +401,18 @@ class KDJStrategy(BaseStrategy):
             golden_cross_list,
             dead_cross_list,
             watch_list,
-            focus_watch_list
+            focus_watch_list,
+            prev_focus_section=None
     ):
         lines = ["## 每日观察"]
 
-        self.addNotifierText(lines, "🔥昨日金叉", golden_cross_list)
+        # 昨日重点观察今日表现（放在最前面，优先关注）
+        if prev_focus_section:
+            lines.extend(prev_focus_section)
 
-        self.addNotifierText(lines, "🔥昨日死叉", dead_cross_list)
+        # self.addNotifierText(lines, "🔥昨日金叉", golden_cross_list)
+
+        # self.addNotifierText(lines, "🔥昨日死叉", dead_cross_list)
 
         self.addNotifierText(lines, "⭐持续观察", watch_list)
 
@@ -347,15 +464,27 @@ class KDJStrategy(BaseStrategy):
             result.focus_watch_list
         )
 
+        # 加载上次保存的重点观察列表，获取今日涨幅
+        prev_data = self._load_prev_focus_watch()
+        prev_focus_section = None
+        if prev_data:
+            print(f"发现上次重点观察记录（{prev_data.get('date', '?')}），正在获取今日涨幅...")
+            prev_focus_section, has_data = self._build_prev_focus_section(prev_data)
+            if has_data:
+                print("昨日重点观察今日表现已生成")
+        else:
+            print("无历史重点观察记录，跳过回溯")
+
         markdown = self.build_markdown(
             result.golden_cross_list,
             result.dead_cross_list,
             result.watch_list,
-            result.focus_watch_list
+            result.focus_watch_list,
+            prev_focus_section=prev_focus_section
         )
 
         ths = THSImporter()
-        ths.import_target_stocks(result.watch_list)
+        ths.import_target_stocks(result.focus_watch_list)
 
         notifier = DingTalkNotifier(
             # webhook= os.getenv("DINGTALK_WEBHOOK"),
@@ -367,6 +496,9 @@ class KDJStrategy(BaseStrategy):
             "每日观察",
             markdown
         )
+
+        # 保存今日重点观察列表，供下次运行回溯
+        self._save_focus_watch(result.focus_watch_list)
 
     
    
